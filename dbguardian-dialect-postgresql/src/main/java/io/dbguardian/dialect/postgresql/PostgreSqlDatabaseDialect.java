@@ -18,7 +18,7 @@ public class PostgreSqlDatabaseDialect implements DatabaseDialect {
     public static final String PROMOTE_SQL = "SELECT pg_promote()";
     public static final String WAL_RECEIVER_STATUS_SQL = "SELECT status FROM pg_stat_wal_receiver";
     public static final String REPLICATION_CLIENTS_SQL = "SELECT application_name, client_addr, state, sync_state, replay_lsn FROM pg_stat_replication";
-    public static final String REPLICA_STATUS_SQL = "SELECT CASE WHEN pg_is_in_recovery() THEN 'streaming' ELSE 'primary' END AS replica_io_running, CASE WHEN pg_is_in_recovery() THEN 'streaming' ELSE 'primary' END AS replica_sql_running, COALESCE(EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp()), 0)::bigint AS replay_lag_seconds, (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END)::text AS executed_position";
+    public static final String REPLICA_STATUS_SQL = "SELECT CASE WHEN pg_is_in_recovery() THEN COALESCE((SELECT COALESCE(status, 'streaming') FROM pg_stat_wal_receiver LIMIT 1), 'disconnected') ELSE 'primary' END AS replica_io_running, CASE WHEN pg_is_in_recovery() THEN 'streaming' ELSE 'primary' END AS replica_sql_running, COALESCE(EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp()), 0)::bigint AS replay_lag_seconds, (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END)::text AS executed_position";
     public static final String PRIMARY_STATUS_SQL = "SELECT (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END)::text AS executed_position";
     public static final String ENABLE_READ_ONLY_SQL = "ALTER SYSTEM SET default_transaction_read_only = on";
     public static final String DISABLE_READ_ONLY_SQL = "ALTER SYSTEM SET default_transaction_read_only = off";
@@ -129,7 +129,7 @@ public class PostgreSqlDatabaseDialect implements DatabaseDialect {
 
     @Override
     public boolean isReplicaRunning(String ioRunning, String sqlRunning) {
-        return isWalReceiverStreaming(ioRunning) || isWalReceiverStreaming(sqlRunning);
+        return isWalReceiverStreaming(ioRunning) && isWalReceiverStreaming(sqlRunning);
     }
 
     public static boolean isWalReceiverStreaming(String status) {

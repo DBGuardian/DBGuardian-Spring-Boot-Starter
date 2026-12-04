@@ -47,6 +47,10 @@ public interface DatabaseDialect {
         return null;
     }
 
+    default String getGlobalReadOnlyStatusSql() {
+        return null;
+    }
+
     default String getDisableReadOnlySql() {
         return null;
     }

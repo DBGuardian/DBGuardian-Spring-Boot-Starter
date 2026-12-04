@@ -9,12 +9,16 @@ public class DbGuardianImportSelector implements ImportSelector, EnvironmentAwar
 
     private static final String BOOT2_AUTO_CONFIGURATION = "io.dbguardian.boot2.config.DbGuardianBoot2AutoConfiguration";
     private static final String BOOT3_AUTO_CONFIGURATION = "io.dbguardian.boot3.config.DbGuardianBoot3AutoConfiguration";
+    private static final String BOOT4_AUTO_CONFIGURATION = "io.dbguardian.boot4.config.DbGuardianBoot4AutoConfiguration";
 
     private Environment environment;
 
     @Override
     public String[] selectImports(AnnotationMetadata importingClassMetadata) {
         ClassLoader classLoader = getClass().getClassLoader();
+        if (isPresent(BOOT4_AUTO_CONFIGURATION, classLoader) && isPresent("org.springframework.boot.autoconfigure.AutoConfiguration", classLoader)) {
+            return new String[]{BOOT4_AUTO_CONFIGURATION};
+        }
         if (isPresent(BOOT3_AUTO_CONFIGURATION, classLoader) && isPresent("org.springframework.boot.autoconfigure.AutoConfiguration", classLoader)) {
             return new String[]{BOOT3_AUTO_CONFIGURATION};
         }

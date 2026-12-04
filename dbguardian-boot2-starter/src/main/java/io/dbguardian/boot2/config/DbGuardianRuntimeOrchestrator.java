@@ -41,6 +41,8 @@ public class DbGuardianRuntimeOrchestrator {
     private final FailoverController failoverController;
     private final ReplicationRecoveryCoordinator replicationRecoveryCoordinator;
     private final DatasourceCoordinationService coordinationService;
+    private volatile boolean initialTopologyReconciled;
+    private volatile String lastSyncedCoordinationSummary;
 
     public DbGuardianRuntimeOrchestrator(DbGuardianProperties dbGuardianProperties,
                                          SpringDataSourceProperties dataSourceProperties,
@@ -98,7 +100,9 @@ public class DbGuardianRuntimeOrchestrator {
         if (!dbGuardianProperties.isEnabled() || !dataSourceProperties.isEnabled() || !dataSourceProperties.getRuntime().isPeriodicHealthCheckEnabled()) {
             return;
         }
-        dataSourceHealthChecker.triggerHealthCheck();
+        if (!dataSourceHealthChecker.isRunning()) {
+            dataSourceHealthChecker.triggerHealthCheck();
+        }
         refreshRuntimeState("periodic_orchestration");
         ensureCoordinationInitializedAndSync();
     }
@@ -109,8 +113,11 @@ public class DbGuardianRuntimeOrchestrator {
             return;
         }
         DataSourceWrapper configuredSlave = resolveConfiguredSlave();
-        if (resolveDialect(resolveConfiguredMaster()) instanceof GtidDatabaseDialect
-                && (currentState.getPendingOriginalMasterId() != null
+        if (currentState != null
+                && !ClusterStatus.DEGRADED.equals(currentState.getStatus())
+                && (ClusterStatus.SLAVE_PROMOTED.equals(currentState.getStatus())
+                || currentState.isRecoveryInProgress()
+                || currentState.getPendingOriginalMasterId() != null
                 || (configuredSlave != null && configuredSlave.getId().equals(currentState.getActiveMasterId())))) {
             // Health checks use the physical writer/replica roles once the configured replica has been promoted.
             return;
@@ -119,30 +126,36 @@ public class DbGuardianRuntimeOrchestrator {
         boolean masterOk = isMasterAvailable();
         boolean slaveOk = isSlaveAvailable();
         if (masterOk && slaveOk) {
-            determineAndConfigureMasterSlave();
+            determineAndConfigureMasterSlave(reason);
             return;
         }
         if (masterOk) {
-            runtimeStateManager.markMasterActive(resolveMasterNodeId(), resolveMasterNodeId(), reason + "_master_only");
-            log.info("数据源状态已恢复正常: MASTER_ACTIVE（只有主库可用）");
+            String masterNodeId = resolveMasterNodeId();
+            if (isSlaveConfigured()) {
+                boolean changed = !ClusterStatus.MASTER_ACTIVE.equals(currentState.getStatus())
+                        || !masterNodeId.equals(currentState.getActiveMasterId())
+                        || !masterNodeId.equals(currentState.getActiveReadNodeId())
+                        || !currentState.isSlaveReadsBlocked();
+                runtimeStateManager.markSlaveReadsFallbackToMaster(masterNodeId, reason + "_slave_unavailable");
+                if (changed || !"periodic_orchestration".equals(reason)) {
+                    log.info("数据源状态: MASTER_ACTIVE（从库不可用，读请求已切换至主库）");
+                }
+            } else {
+                boolean changed = !ClusterStatus.MASTER_ACTIVE.equals(currentState.getStatus())
+                        || !masterNodeId.equals(currentState.getActiveMasterId())
+                        || !masterNodeId.equals(currentState.getActiveReadNodeId())
+                        || currentState.isSlaveReadsBlocked();
+                runtimeStateManager.markMasterActive(masterNodeId, masterNodeId, reason + "_master_only");
+                if (changed || !"periodic_orchestration".equals(reason)) {
+                    log.info("数据源状态已恢复正常: MASTER_ACTIVE（只有主库可用）");
+                }
+            }
             return;
         }
         if (slaveOk) {
-            if (isPostgreSql(resolveConfiguredSlave())) {
-                String failedMasterId = currentState.getActiveMasterId() != null
-                        ? currentState.getActiveMasterId()
-                        : resolveMasterNodeId();
-                if (failoverController.promoteStartupSlaveToPrimary(resolveConfiguredSlave(), failedMasterId,
-                        reason + "_postgresql_slave_only")) {
-                    log.warn("数据源状态已恢复: SLAVE_PROMOTED（PostgreSQL 从库启动期升主）");
-                    return;
-                }
-            }
             if (!ClusterStatus.SLAVE_PROMOTED.equals(currentState.getStatus())
                     && !currentState.isRecoveryInProgress()) {
-                String failedMasterId = currentState.getActiveMasterId() != null
-                        ? currentState.getActiveMasterId()
-                        : resolveMasterNodeId();
+                String failedMasterId = resolveMasterNodeId();
                 log.warn("检测到主库不可用且从库可用，直接触发故障转移控制器执行真实升主: reason={}, failedMasterId={}", reason, failedMasterId);
                 failoverController.handleMasterFailure(failedMasterId);
                 if (ClusterStatus.SLAVE_PROMOTED.equals(runtimeStateManager.current().getStatus())) {
@@ -150,8 +163,6 @@ public class DbGuardianRuntimeOrchestrator {
                 }
                 return;
             }
-            runtimeStateManager.markSlavePromoted(resolveReadNodeId(), currentState.getPendingOriginalMasterId(), reason + "_slave_promoted");
-            log.warn("数据源状态已恢复: SLAVE_PROMOTED（从库升为主库）");
             return;
         }
         if (dataSourceProperties.isAllowDegradedStartup()) {
@@ -163,6 +174,10 @@ public class DbGuardianRuntimeOrchestrator {
     }
 
     private boolean attemptOriginalMasterRecovery(String reason, ClusterRuntimeState state) {
+        String recoveringNodeId = resolveRecoveringOriginalMasterNodeId(state);
+        if (recoveringNodeId == null) {
+            return false;
+        }
         if (!dataSourceProperties.getRecovery().isEnabled()
                 || (!dataSourceProperties.getRecovery().isAutoFailback()
                 && !(resolveDialect(resolveConfiguredMaster()) instanceof GtidDatabaseDialect))) {
@@ -172,11 +187,11 @@ public class DbGuardianRuntimeOrchestrator {
                     dataSourceProperties.getRecovery().isAutoFailback());
             return false;
         }
-        if (!isOriginalMasterAvailable(state)) {
+        if (!isOriginalMasterAvailable(recoveringNodeId)) {
             log.debug("跳过原主恢复闭环: reason={}, originalMasterUnavailable={}, pendingOriginalMaster={}",
                     reason,
                     true,
-                    state == null ? null : state.getPendingOriginalMasterId());
+                    recoveringNodeId);
             return false;
         }
         boolean shouldRecover = replicationRecoveryCoordinator.shouldRecover(state);
@@ -212,13 +227,27 @@ public class DbGuardianRuntimeOrchestrator {
         return true;
     }
 
-    private boolean isOriginalMasterAvailable(ClusterRuntimeState state) {
-        if (state == null || state.getPendingOriginalMasterId() == null) {
+    private String resolveRecoveringOriginalMasterNodeId(ClusterRuntimeState state) {
+        if (state == null) {
+            return null;
+        }
+        String recoveringNodeId = state.getPendingOriginalMasterId();
+        if (recoveringNodeId == null
+                && (ClusterStatus.CATCHING_UP_ORIGINAL_MASTER.equals(state.getStatus())
+                || ClusterStatus.RESTORING_ORIGINAL_MASTER.equals(state.getStatus())
+                || ClusterStatus.RESTORING_REPLICATION.equals(state.getStatus()))) {
+            recoveringNodeId = state.getRecoverySourceNodeId();
+        }
+        return recoveringNodeId;
+    }
+
+    private boolean isOriginalMasterAvailable(String recoveringNodeId) {
+        if (recoveringNodeId == null) {
             return false;
         }
-        DataSourceWrapper recoveringNode = dataSourceRegistry.getMaster(state.getPendingOriginalMasterId());
+        DataSourceWrapper recoveringNode = dataSourceRegistry.getMaster(recoveringNodeId);
         if (recoveringNode == null && resolveDialect(resolveConfiguredMaster()) instanceof GtidDatabaseDialect) {
-            recoveringNode = dataSourceRegistry.getSlave(state.getPendingOriginalMasterId());
+            recoveringNode = dataSourceRegistry.getSlave(recoveringNodeId);
         }
         return recoveringNode != null && recoveringNode.isAvailable();
     }
@@ -241,12 +270,14 @@ public class DbGuardianRuntimeOrchestrator {
         }
     }
 
-    private synchronized void determineAndConfigureMasterSlave() {
+    private synchronized void determineAndConfigureMasterSlave(String reason) {
         if (!isMasterAvailable() || !isSlaveAvailable()) {
-            runtimeStateManager.markMasterActive(resolveMasterNodeId(), resolveMasterNodeId(),
-                    "replication_comparison_skipped_node_unavailable");
-            log.info("跳过主从复制位点比较，降级到单主库模式: masterAvailable={}, slaveAvailable={}",
-                    isMasterAvailable(), isSlaveAvailable());
+            String masterId = resolveMasterNodeId();
+            if (isSlaveConfigured()) {
+                runtimeStateManager.markSlaveReadsFallbackToMaster(masterId, "replication_comparison_skipped_node_unavailable");
+            } else {
+                runtimeStateManager.markMasterActive(masterId, masterId, "replication_comparison_skipped_node_unavailable");
+            }
             return;
         }
         DataSourceWrapper master = resolveConfiguredMaster();
@@ -255,8 +286,20 @@ public class DbGuardianRuntimeOrchestrator {
             runtimeStateManager.markMasterActive(resolveMasterNodeId(), resolveReadNodeId(), "single_side_available_without_replication_chain");
             return;
         }
+        if (!isNodeReachable(slave)) {
+            markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable");
+            return;
+        }
         if (isStableMasterSlaveTopology(master, slave)) {
-            log.debug("主从拓扑稳定，跳过重复编排: master={}, slave={}", master.getId(), slave.getId());
+            if (!"periodic_orchestration".equals(reason)) {
+                log.debug("主从拓扑稳定，跳过重复编排: master={}, slave={}", master.getId(), slave.getId());
+            } else {
+                log.trace("主从拓扑稳定，跳过重复编排: master={}, slave={}", master.getId(), slave.getId());
+            }
+            return;
+        }
+        if (!slave.isAvailable() || !isNodeReachable(slave)) {
+            markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable");
             return;
         }
 
@@ -264,11 +307,16 @@ public class DbGuardianRuntimeOrchestrator {
         if (dialect instanceof GtidDatabaseDialect) {
             failoverController.reconcileGtidTopology(master, slave, (GtidDatabaseDialect) dialect,
                     dataSourceProperties.getRecovery().isEnabled(), dataSourceProperties.getRecovery().isAutoFailback());
+            initialTopologyReconciled = true;
             return;
         }
 
         String masterGtid = getGtidPosition(master);
         String slaveGtid = getGtidPosition(slave);
+        if (!slave.isAvailable() || !isNodeReachable(slave)) {
+            markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable_after_gtid_read");
+            return;
+        }
         String positionLabel = resolvePositionLabel(master, slave);
         log.info("主库 {}: {}", positionLabel, emptyToUnknown(masterGtid));
         log.info("从库 {}: {}", positionLabel, emptyToUnknown(slaveGtid));
@@ -277,19 +325,37 @@ public class DbGuardianRuntimeOrchestrator {
         if (masterPreferred) {
             log.info("主库数据更新，以主库为主库");
             if (attemptStartupPostgreSqlReplicationRestore(master, slave, masterGtid, slaveGtid)) {
+                initialTopologyReconciled = true;
                 return;
             }
             disableReadOnly(master, "已关闭数据源只读模式");
-            enableReadOnly(slave, "已启用数据源只读模式");
+            if (!enableReadOnly(slave, "已启用数据源只读模式")) {
+                if (!slave.isAvailable() || !isNodeReachable(slave)) {
+                    markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable_during_readonly");
+                    return;
+                }
+            }
+            if (!slave.isAvailable() || !isNodeReachable(slave)) {
+                markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable_before_replication");
+                return;
+            }
             if (isReplicaReplicationHealthy(slave)) {
                 log.info("从库复制已健康，跳过重复配置: slave={}", slave.getId());
+            } else if (slave.isAvailable() && isNodeReachable(slave)) {
+                if (!configureSlaveReplication(master, slave) && (!slave.isAvailable() || !isNodeReachable(slave))) {
+                    markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable_during_replication");
+                    return;
+                }
             } else {
-                configureSlaveReplication(master, slave);
+                markSlaveUnavailableAndFallbackToMaster(master, slave, "slave_unreachable_before_replication");
+                return;
             }
             runtimeStateManager.markMasterActive(master.getId(), slave.getId(), "startup_master_confirmed");
+            initialTopologyReconciled = true;
             log.info("数据源状态已恢复正常: MASTER_ACTIVE（两个数据源都可用）");
         } else {
             log.info("从库数据更新，以从库为主库");
+            initialTopologyReconciled = true;
             if (attemptStartupPostgreSqlRecoveryClosure(master, slave, slaveGtid)) {
                 return;
             }
@@ -317,6 +383,22 @@ public class DbGuardianRuntimeOrchestrator {
                     emptyToUnknown(slaveGtid));
             runtimeStateManager.markMasterActive(master.getId(), slave.getId(), "startup_postgresql_replication_already_healthy");
             return true;
+        }
+        if (isPostgreSqlStandby(master) && isPostgreSqlPrimary(slave)) {
+            if (!dataSourceProperties.getRecovery().isEnabled()) {
+                failoverController.promoteStartupSlaveToPrimary(slave, master.getId(), "startup_postgresql_existing_promoted_primary");
+                return true;
+            }
+            if (!dataSourceProperties.getRecovery().isAutoFailback()) {
+                if (isReplicaReplicationHealthy(master)) {
+                    failoverController.setCurrentMasterId(slave.getId());
+                    runtimeStateManager.markMasterActive(slave.getId(), master.getId(), "startup_postgresql_promoted_primary_retained");
+                    log.info("PostgreSQL 自动回切已关闭，已升主从库继续保留为主库: primary={}, standby={}", slave.getId(), master.getId());
+                } else {
+                    failoverController.promoteStartupSlaveToPrimary(slave, master.getId(), "startup_postgresql_promoted_primary_retained");
+                }
+                return true;
+            }
         }
         String replicationDecision = "startup_master_lsn=" + emptyToUnknown(masterGtid)
                 + ", slave_lsn=" + emptyToUnknown(slaveGtid);
@@ -369,27 +451,35 @@ public class DbGuardianRuntimeOrchestrator {
         if (coordinationService == null || !coordinationService.isHealthy()) {
             return;
         }
-        coordinationService.registerAsMaster(coordinationService.getInstanceId());
         if (resolveDialect(resolveConfiguredMaster()) instanceof GtidDatabaseDialect) {
             // The controller publishes transitions with node IDs. A bare NORMAL would clear
             // a pending recovery on peers without identifying the active writer.
+            coordinationService.registerAsMaster(coordinationService.getInstanceId());
             return;
         }
-        ClusterStatus currentStatus = runtimeStateManager.current().getStatus();
+        ClusterRuntimeState current = runtimeStateManager.current();
+        ClusterStatus currentStatus = current.getStatus();
+        String summary = String.valueOf(currentStatus) + ":" + current.getActiveMasterId()
+                + ":" + current.getActiveReadNodeId() + ":" + current.isSlaveReadsBlocked();
+        if (summary.equals(lastSyncedCoordinationSummary)) {
+            return;
+        }
+        coordinationService.registerAsMaster(coordinationService.getInstanceId());
         if (ClusterStatus.SLAVE_PROMOTED.equals(currentStatus)) {
             coordinationService.setMasterStatus(DatasourceCoordinationService.STATUS_SLAVE_PROMOTED);
             runtimeStateManager.replayStatusMessage(DatasourceCoordinationService.STATUS_SLAVE_PROMOTED);
         } else if (currentStatus != null && currentStatus.isRecoveryStage()) {
             coordinationService.broadcastRecoveryStage(
                     currentStatus.name(),
-                    runtimeStateManager.current().getRecoverySourceNodeId(),
-                    runtimeStateManager.current().getRecoveryTargetNodeId(),
-                    runtimeStateManager.current().getLastReason()
+                    current.getRecoverySourceNodeId(),
+                    current.getRecoveryTargetNodeId(),
+                    current.getLastReason()
             );
         } else {
             coordinationService.setMasterStatus(DatasourceCoordinationService.STATUS_NORMAL);
             runtimeStateManager.replayStatusMessage(DatasourceCoordinationService.STATUS_NORMAL);
         }
+        lastSyncedCoordinationSummary = summary;
         log.info("状态已同步到 Redis: {}", currentStatus);
     }
 
@@ -414,14 +504,21 @@ public class DbGuardianRuntimeOrchestrator {
         try (Connection connection = openStartupHealthCheckConnection(dataSource)) {
             return connection.isValid(5);
         } catch (SQLException ex) {
-            log.warn("数据库启动探测失败: nodeId={}, reason={}", dataSource.getId(), ex.getMessage());
+            if (dataSource.isMaster()) {
+                log.warn("主库启动探测不可达: nodeId={}", dataSource.getId());
+            }
+            return false;
+        } catch (RuntimeException ex) {
+            if (dataSource.isMaster()) {
+                log.warn("主库启动探测不可达: nodeId={}", dataSource.getId());
+            }
             return false;
         }
     }
 
     private Connection openStartupHealthCheckConnection(DataSourceWrapper dataSource) throws SQLException {
         if (isDirectJdbcDatabase(dataSource)) {
-            return DriverManager.getConnection(dataSource.getUrl(), dataSource.getUsername(), dataSource.getPassword());
+            return openDirectConnectionWithTimeout(dataSource);
         }
         return dataSource.getDataSource().getConnection();
     }
@@ -436,9 +533,37 @@ public class DbGuardianRuntimeOrchestrator {
 
     private Connection openDirectOrPoolConnection(DataSourceWrapper dataSource) throws SQLException {
         if (isDirectJdbcDatabase(dataSource)) {
-            return DriverManager.getConnection(dataSource.getUrl(), dataSource.getUsername(), dataSource.getPassword());
+            return openDirectConnectionWithTimeout(dataSource);
         }
         return dataSource.getDataSource().getConnection();
+    }
+
+    private Connection openDirectConnectionWithTimeout(DataSourceWrapper wrapper) throws SQLException {
+        String url = wrapper.getUrl();
+        java.util.Properties props = new java.util.Properties();
+        if (wrapper.getUsername() != null) {
+            props.setProperty("user", wrapper.getUsername());
+        }
+        if (wrapper.getPassword() != null) {
+            props.setProperty("password", wrapper.getPassword());
+        }
+        String lowerUrl = url == null ? "" : url.toLowerCase();
+        if (lowerUrl.startsWith("jdbc:mysql:") || lowerUrl.startsWith("jdbc:mariadb:")) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                props.setProperty("connectTimeout", "3000");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                props.setProperty("socketTimeout", "5000");
+            }
+        } else if (lowerUrl.startsWith("jdbc:postgresql:")) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                props.setProperty("connectTimeout", "3");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                props.setProperty("socketTimeout", "5");
+            }
+        }
+        return DriverManager.getConnection(url, props);
     }
 
     private boolean isPostgreSql(DataSourceWrapper dataSource) {
@@ -446,6 +571,28 @@ public class DbGuardianRuntimeOrchestrator {
         return dialect != null
                 && dialect.getDatabaseType() != null
                 && "postgresql".equalsIgnoreCase(dialect.getDatabaseType());
+    }
+
+    private boolean isPostgreSqlPrimary(DataSourceWrapper dataSource) {
+        return readPostgreSqlRecoveryMode(dataSource, false);
+    }
+
+    private boolean isPostgreSqlStandby(DataSourceWrapper dataSource) {
+        return readPostgreSqlRecoveryMode(dataSource, true);
+    }
+
+    private boolean readPostgreSqlRecoveryMode(DataSourceWrapper dataSource, boolean expectedRecoveryMode) {
+        if (!isPostgreSql(dataSource)) {
+            return false;
+        }
+        try (Connection connection = openDirectOrPoolConnection(dataSource);
+             Statement statement = connection.createStatement();
+             ResultSet rs = statement.executeQuery("SELECT pg_is_in_recovery()")) {
+            return rs.next() && rs.getBoolean(1) == expectedRecoveryMode;
+        } catch (SQLException ex) {
+            log.debug("读取 PostgreSQL 节点角色失败: nodeId={}, reason={}", dataSource.getId(), ex.getMessage());
+            return false;
+        }
     }
     private boolean isMasterAvailable() {
         return dataSourceRegistry.getAvailableMasterCount() > 0;
@@ -456,6 +603,9 @@ public class DbGuardianRuntimeOrchestrator {
     }
 
     private boolean isStableMasterSlaveTopology(DataSourceWrapper master, DataSourceWrapper slave) {
+        if (!initialTopologyReconciled) {
+            return false;
+        }
         if (master == null || slave == null || !isMasterAvailable() || !isSlaveAvailable()) {
             return false;
         }
@@ -464,9 +614,37 @@ public class DbGuardianRuntimeOrchestrator {
                 || state.isDegraded() || state.isSlaveReadsBlocked()) {
             return false;
         }
-        return master.getId().equals(state.getActiveMasterId())
+        if (master.getId().equals(state.getActiveMasterId())
                 && slave.getId().equals(state.getActiveReadNodeId())
-                && isReplicaReplicationHealthy(slave);
+                && isReplicaReplicationHealthy(slave)
+                && isReplicaReadOnly(slave)) {
+            return true;
+        }
+        return isPostgreSql(master)
+                && (!dataSourceProperties.getRecovery().isAutoFailback()
+                || dataSourceProperties.getRecovery().getPostgresql().isKeepPromotedPrimary())
+                && slave.getId().equals(state.getActiveMasterId())
+                && master.getId().equals(state.getActiveReadNodeId())
+                && isReplicaReplicationHealthy(master)
+                && isReplicaReadOnly(master);
+    }
+
+    private boolean isReplicaReadOnly(DataSourceWrapper slave) {
+        if (slave == null) {
+            return false;
+        }
+        DatabaseDialect dialect = resolveDialect(slave);
+        if (dialect == null || dialect.getGlobalReadOnlyStatusSql() == null) {
+            return true;
+        }
+        try (Connection connection = openDirectOrPoolConnection(slave);
+             Statement statement = connection.createStatement();
+             ResultSet rs = statement.executeQuery(dialect.getGlobalReadOnlyStatusSql())) {
+            return rs.next() && rs.getBoolean(1) && !rs.wasNull();
+        } catch (SQLException ex) {
+            log.debug("读取从库只读状态失败: nodeId={}, reason={}", slave.getId(), ex.getMessage());
+            return false;
+        }
     }
 
     private DataSourceWrapper resolveConfiguredMaster() {
@@ -488,17 +666,67 @@ public class DbGuardianRuntimeOrchestrator {
         return dataSourceRegistry.getSlave(nodeId);
     }
 
-    private void configureSlaveReplication(DataSourceWrapper master, DataSourceWrapper slave) {
+    private boolean isNodeReachable(DataSourceWrapper dataSource) {
+        if (dataSource == null) {
+            return false;
+        }
+        try (Connection connection = openStartupHealthCheckConnection(dataSource)) {
+            return connection != null && connection.isValid(3);
+        } catch (SQLException ex) {
+            return false;
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    private void markSlaveUnavailableAndFallbackToMaster(DataSourceWrapper master, DataSourceWrapper slave, String reason) {
+        boolean wasAvailable = slave != null && slave.isAvailable();
+        if (slave != null) {
+            dataSourceRegistry.updateSlaveAvailability(slave.getId(), false);
+            runtimeStateManager.updateSlaveStatus(slave.getId(), false, false, 0L, reason);
+        }
+        String masterId = master != null ? master.getId() : resolveMasterNodeId();
+        ClusterRuntimeState state = runtimeStateManager.current();
+        boolean fallbackNeeded = state == null || !state.isSlaveReadsBlocked() || !masterId.equals(state.getActiveReadNodeId());
+        runtimeStateManager.markSlaveReadsFallbackToMaster(masterId, reason);
+        if (wasAvailable || fallbackNeeded) {
+            log.info("从库 {} 不可用，读请求已切换至主库", slave != null ? slave.getId() : "slave");
+        }
+    }
+
+    private boolean isConnectionFailure(SQLException ex) {
+        if (ex == null) {
+            return false;
+        }
+        String sqlState = ex.getSQLState();
+        if (sqlState != null && sqlState.startsWith("08")) {
+            return true;
+        }
+        String message = ex.getMessage();
+        if (message == null) {
+            return false;
+        }
+        String lower = message.toLowerCase();
+        return lower.contains("communications link failure")
+                || lower.contains("connection refused")
+                || lower.contains("connect timed out")
+                || lower.contains("connection reset");
+    }
+
+    private boolean configureSlaveReplication(DataSourceWrapper master, DataSourceWrapper slave) {
+        if (master == null || slave == null || !slave.isAvailable()) {
+            return false;
+        }
         String replicationUser = dataSourceProperties.getReplication().getMasterUser();
         String replicationPassword = dataSourceProperties.getReplication().getMasterPassword();
         DatabaseDialect dialect = resolveDialect(slave);
         if (dialect == null || dialect.getStartReplicationSql() == null || dialect.buildChangeReplicationSourceSql("", 0, "", "") == null) {
             log.info("当前方言不支持复制重建，跳过: slave={}", slave.getId());
-            return;
+            return true;
         }
         if (isBlank(replicationUser) || isBlank(replicationPassword)) {
             log.info("未配置复制用户，跳过复制重建");
-            return;
+            return true;
         }
         try (Connection connection = openDirectOrPoolConnection(slave);
              Statement statement = connection.createStatement()) {
@@ -511,8 +739,14 @@ public class DbGuardianRuntimeOrchestrator {
             statement.execute(sql);
             statement.execute(dialect.getStartReplicationSql());
             log.info("已配置从库复制主库: {}:{}", dialect.getHostFromJdbcUrl(master.getUrl()), dialect.getPortFromJdbcUrl(master.getUrl()));
+            return true;
         } catch (SQLException ex) {
+            if (isConnectionFailure(ex) || !isNodeReachable(slave)) {
+                dataSourceRegistry.updateSlaveAvailability(slave.getId(), false);
+                return false;
+            }
             log.warn("配置从库复制主库失败: {}", ex.getMessage());
+            return false;
         }
     }
 
@@ -567,6 +801,9 @@ public class DbGuardianRuntimeOrchestrator {
     }
 
     private String getGtidPosition(DataSourceWrapper wrapper) {
+        if (wrapper == null || (!wrapper.isMaster() && !wrapper.isAvailable())) {
+            return "";
+        }
         DatabaseDialect dialect = resolveDialect(wrapper);
         if (dialect == null || dialect.getShowPrimaryStatusSql() == null || dialect.getExecutedPositionColumn() == null) {
             return "";
@@ -579,7 +816,10 @@ public class DbGuardianRuntimeOrchestrator {
                 return gtid == null ? "" : gtid;
             }
         } catch (SQLException ex) {
-            log.debug("获取节点复制位点失败: nodeId={}, reason={}", wrapper.getId(), ex.getMessage());
+            if (!wrapper.isMaster() && isConnectionFailure(ex)) {
+                dataSourceRegistry.updateSlaveAvailability(wrapper.getId(), false);
+            }
+        } catch (RuntimeException ex) {
         }
         return "";
     }
@@ -597,10 +837,15 @@ public class DbGuardianRuntimeOrchestrator {
     }
 
     private boolean isNewerOrEqual(String primaryGtid, String secondaryGtid) {
-        if (primaryGtid == null || primaryGtid.trim().isEmpty()) {
+        boolean primaryEmpty = primaryGtid == null || primaryGtid.trim().isEmpty();
+        boolean secondaryEmpty = secondaryGtid == null || secondaryGtid.trim().isEmpty();
+        if (primaryEmpty && secondaryEmpty) {
+            return true;
+        }
+        if (primaryEmpty) {
             return false;
         }
-        if (secondaryGtid == null || secondaryGtid.trim().isEmpty()) {
+        if (secondaryEmpty) {
             return true;
         }
         Long lsnComparison = comparePostgreSqlLsn(primaryGtid, secondaryGtid);
@@ -673,29 +918,35 @@ public class DbGuardianRuntimeOrchestrator {
         }
         try (Connection connection = openDirectOrPoolConnection(wrapper);
              Statement statement = connection.createStatement()) {
-            statement.execute(dialect.getDisableReadOnlySql());
             executeIfPresent(statement, dialect.getDisableStrictReadOnlySql());
+            statement.execute(dialect.getDisableReadOnlySql());
             log.info(successLog);
         } catch (SQLException ex) {
-            log.debug("关闭只读模式失败: nodeId={}, reason={}", wrapper.getId(), ex.getMessage());
+            log.warn("关闭只读模式失败: nodeId={}, reason={}", wrapper.getId(), ex.getMessage());
         }
     }
 
-    private void enableReadOnly(DataSourceWrapper wrapper, String successLog) {
-        if (wrapper == null) {
-            return;
+    private boolean enableReadOnly(DataSourceWrapper wrapper, String successLog) {
+        if (wrapper == null || (!wrapper.isMaster() && !wrapper.isAvailable())) {
+            return false;
         }
         DatabaseDialect dialect = resolveDialect(wrapper);
         if (dialect == null || dialect.getEnableReadOnlySql() == null) {
-            return;
+            return true;
         }
         try (Connection connection = openDirectOrPoolConnection(wrapper);
              Statement statement = connection.createStatement()) {
             statement.execute(dialect.getEnableReadOnlySql());
             executeIfPresent(statement, dialect.getEnableStrictReadOnlySql());
             log.info(successLog);
+            return true;
         } catch (SQLException ex) {
-            log.debug("开启只读模式失败: nodeId={}, reason={}", wrapper.getId(), ex.getMessage());
+            if (!wrapper.isMaster() && (isConnectionFailure(ex) || !isNodeReachable(wrapper))) {
+                dataSourceRegistry.updateSlaveAvailability(wrapper.getId(), false);
+                return false;
+            }
+            log.warn("开启只读模式失败: nodeId={}, reason={}", wrapper.getId(), ex.getMessage());
+            return false;
         }
     }
 

@@ -32,11 +32,20 @@
 
         <spring-boot-2.version>2.7.18</spring-boot-2.version>
         <spring-boot-3.version>3.3.12</spring-boot-3.version>
+        <spring-boot-4.version>4.0.6</spring-boot-4.version>
         <spring-framework-5.version>5.3.39</spring-framework-5.version>
         <spring-framework-6.version>6.1.21</spring-framework-6.version>
+        <spring-framework-7.version>7.0.7</spring-framework-7.version>
+        <spring-data-redis-4.version>4.0.5</spring-data-redis-4.version>
 
         <hikaricp.version>4.0.3</hikaricp.version>
+        <hikaricp-boot4.version>7.0.2</hikaricp-boot4.version>
+        <aspectj-boot4.version>1.9.27</aspectj-boot4.version>
+        <jakarta-annotation-boot4.version>3.0.0</jakarta-annotation-boot4.version>
         <slf4j.version>1.7.36</slf4j.version>
+        <slf4j-boot4.version>2.0.17</slf4j-boot4.version>
+        <junit-jupiter-boot4.version>6.0.3</junit-jupiter-boot4.version>
+        <h2-boot4.version>2.4.240</h2-boot4.version>
         <lombok.version>1.18.34</lombok.version>
     </properties>
 
@@ -102,6 +111,30 @@
             <modules>
                 <module>dbguardian-boot3-starter</module>
             </modules>
+        </profile>
+        <profile>
+            <id>boot4-on-jdk17-plus</id>
+            <activation>
+                <jdk>[17,)</jdk>
+            </activation>
+            <modules>
+                <module>dbguardian-boot4-starter</module>
+            </modules>
+        </profile>
+        <profile>
+            <id>boot4-sb42-on-jdk27-plus</id>
+            <activation>
+                <jdk>[27,)</jdk>
+            </activation>
+            <properties>
+                <spring-boot-4.version>4.2.0</spring-boot-4.version>
+                <spring-framework-7.version>7.1.0</spring-framework-7.version>
+                <spring-data-redis-4.version>4.2.0</spring-data-redis-4.version>
+                <hikaricp-boot4.version>7.1.0</hikaricp-boot4.version>
+                <slf4j-boot4.version>2.0.20</slf4j-boot4.version>
+                <junit-jupiter-boot4.version>6.1.3</junit-jupiter-boot4.version>
+                <h2-boot4.version>2.5.252</h2-boot4.version>
+            </properties>
         </profile>
     </profiles>
 </project>

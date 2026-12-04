@@ -34,9 +34,10 @@ set "STARTUP_WAIT_SECONDS=%DBGUARDIAN_STARTUP_WAIT_SECONDS%"
 if not defined STARTUP_WAIT_SECONDS set "STARTUP_WAIT_SECONDS=60"
 
 call :log check new primary status
+set "PRIMARY_STATE="
 set "PGPASSWORD=%REPL_PASS%"
 for /f "usebackq delims=" %%i in (`"%PSQL_CMD%" -h "%NEW_PRIMARY_HOST%" -p "%NEW_PRIMARY_PORT%" -U "%REPL_USER%" -d postgres -Atqc "select case when pg_is_in_recovery() then 'standby' else 'primary' end"`) do set "PRIMARY_STATE=%%i"
-if /i not "%PRIMARY_STATE%"=="primary" call :fail new primary is not writable
+if /i not "%PRIMARY_STATE%"=="primary" call :fail new primary is not writable (host=%NEW_PRIMARY_HOST%:%NEW_PRIMARY_PORT%, role=%PRIMARY_STATE%)
 call :ensureReplicationSlot
 if errorlevel 1 exit /b 1
 

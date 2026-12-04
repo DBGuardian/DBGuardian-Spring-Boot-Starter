@@ -181,7 +181,8 @@ log "verify recovery execution host"
 ensure_old_primary_execution_host
 
 log "check new primary status"
-source_psql -Atqc "select case when pg_is_in_recovery() then 'standby' else 'primary' end" | grep -qx "primary" || fail "new primary is not writable"
+NEW_PRIMARY_ROLE="$(source_psql -Atqc "select case when pg_is_in_recovery() then 'standby' else 'primary' end" || true)"
+[ "$NEW_PRIMARY_ROLE" = "primary" ] || fail "new primary is not writable (host=$NEW_PRIMARY_HOST:$NEW_PRIMARY_PORT, role=${NEW_PRIMARY_ROLE:-unreachable})"
 log "verify pg_rewind source privileges"
 check_source_privileges
 log "precheck target rewind capability"

@@ -90,7 +90,19 @@
         </dependency>
         <dependency>
             <groupId>io.dbguardian</groupId>
+            <artifactId>dbguardian-dialect-mysql</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.dbguardian</groupId>
             <artifactId>dbguardian-dialect-mariadb</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.dbguardian</groupId>
+            <artifactId>dbguardian-dialect-postgresql</artifactId>
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>

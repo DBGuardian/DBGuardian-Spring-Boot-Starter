@@ -21,6 +21,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -65,6 +66,10 @@ public class DataSourceHealthChecker {
         startHealthChecksInternal();
     }
 
+    public boolean isRunning() {
+        return running.get();
+    }
+
     private void startHealthChecksInternal() {
         if (!failoverEnabled) {
             log.info("故障转移已禁用，跳过健康检查");
@@ -89,6 +94,9 @@ public class DataSourceHealthChecker {
         if (!running.get()) {
             return;
         }
+        if (failoverController != null && (failoverController.isFailoverInProgress() || failoverController.isRecoveryInProgress())) {
+            return;
+        }
         for (DataSourceWrapper master : registry.getAllMasters()) {
             DatabaseDialect dialect = resolveDialect(master);
             if (dialect instanceof GtidDatabaseDialect && runtimeStateManager != null) {
@@ -103,12 +111,25 @@ public class DataSourceHealthChecker {
             } else {
                 master.healthCheckFailed();
                 if (wasAvailable) {
+                    ClusterRuntimeState state = runtimeStateManager == null ? null : runtimeStateManager.current();
+                    boolean isActiveWriter = state == null
+                            || state.getActiveMasterId() == null
+                            || master.getId().equals(state.getActiveMasterId());
+                    boolean recoveryWindow = state != null
+                            && (ClusterStatus.SLAVE_PROMOTED.equals(state.getStatus()) || state.isRecoveryInProgress());
                     registry.updateMasterAvailability(master.getId(), false);
-                    if (runtimeStateManager != null) {
-                        runtimeStateManager.markDegraded("master_health_check_failed");
+                    if (isActiveWriter && !recoveryWindow) {
+                        if (runtimeStateManager != null) {
+                            runtimeStateManager.markDegraded("master_health_check_failed");
+                        }
+                        log.error("主库 {} 不可用，连续失败次数={}", master.getId(), master.getConsecutiveFailures());
+                        failoverController.handleMasterFailure(master.getId());
+                    } else if (!isActiveWriter && !recoveryWindow && failoverController != null) {
+                        failoverController.handleSlaveFailure(master.getId());
+                    } else {
+                        log.debug("待恢复原主 {} 在恢复窗口内不可达，跳过重复故障转移: status={}",
+                                master.getId(), state == null ? null : state.getStatus());
                     }
-                    log.error("主库 {} 不可用，连续失败次数={}", master.getId(), master.getConsecutiveFailures());
-                    failoverController.handleMasterFailure(master.getId());
                 }
             }
         }
@@ -136,6 +157,9 @@ public class DataSourceHealthChecker {
         if (!running.get()) {
             return;
         }
+        if (failoverController != null && (failoverController.isFailoverInProgress() || failoverController.isRecoveryInProgress())) {
+            return;
+        }
         for (DataSourceWrapper slave : registry.getAllSlaves()) {
             DatabaseDialect dialect = resolveDialect(slave);
             if (dialect instanceof GtidDatabaseDialect && runtimeStateManager != null) {
@@ -144,7 +168,20 @@ public class DataSourceHealthChecker {
             }
             boolean promotedActiveMaster = isPromotedActiveMaster(slave.getId());
             boolean healthy = isHealthy(slave);
-            boolean replicationHealthy = promotedActiveMaster || (healthy && checkReplicationHealthy(slave));
+            if (promotedActiveMaster && healthy) {
+                ClusterRuntimeState current = runtimeStateManager == null ? null : runtimeStateManager.current();
+                if (current != null && ClusterStatus.MASTER_ACTIVE.equals(current.getStatus())) {
+                    log.debug("节点状态 - 从库 {} 当前保留为主库 (MASTER_ACTIVE, keep-promoted-primary=true)，原主作为从库运行", slave.getId());
+                } else {
+                    log.debug("节点状态 - 从库 {} 当前担任临时主库 (SLAVE_PROMOTED)，读写可用，等待原主恢复", slave.getId());
+                }
+            }
+            ReplicationCheckResult checkResult = (!promotedActiveMaster && healthy)
+                    ? inspectReplicaStatus(slave, dialect)
+                    : new ReplicationCheckResult(promotedActiveMaster, true);
+            boolean replicationHealthy = checkResult.replicationHealthy;
+            boolean readOnlyConfirmed = promotedActiveMaster || !healthy || !replicationHealthy
+                    || checkResult.readOnly || ensureReplicaReadOnly(slave, dialect);
             boolean wasAvailable = registry.getAvailableSlaves().stream().anyMatch(item -> item.getId().equals(slave.getId()));
             if (shouldRecoverSlaveReplication(slave, healthy, replicationHealthy, promotedActiveMaster, wasAvailable)) {
                 boolean rebuilt = failoverController.recoverSlaveReplication(slave.getId());
@@ -155,8 +192,9 @@ public class DataSourceHealthChecker {
             }
             long lag = promotedActiveMaster || !healthy ? 0L : getReplicationLagSeconds(slave);
             boolean promotionCandidate = shouldKeepSlaveAvailableForPromotion(healthy, replicationHealthy);
-            if (healthy && (replicationHealthy || promotionCandidate)) {
+            if (healthy && readOnlyConfirmed && (replicationHealthy || promotionCandidate)) {
                 slave.healthCheckSuccess();
+                registry.updateSlaveAvailability(slave.getId(), true);
                 if (runtimeStateManager != null) {
                     runtimeStateManager.updateSlaveStatus(slave.getId(), true, replicationHealthy, lag,
                             promotedActiveMaster ? "slave_promoted_master_active"
@@ -164,20 +202,31 @@ public class DataSourceHealthChecker {
                                     : "slave_health_check_ok");
                 }
                 applyGtidProtection(slave, promotedActiveMaster);
-                if (!wasAvailable) {
-                    registry.updateSlaveAvailability(slave.getId(), true);
-                    log.info("从库 {} 恢复", slave.getId());
+                boolean blockedByGtidRisk = isSlaveBlockedByGtidRisk(slave.getId(), lag);
+                if (!blockedByGtidRisk && shouldRestoreSlaveReadTraffic(slave.getId(), wasAvailable, promotedActiveMaster, replicationHealthy)) {
+                    log.info("从库 {} 已恢复，读请求已还原至从库", slave.getId());
                     failoverController.handleSlaveRecovery(slave.getId());
+                } else if (!wasAvailable && promotionCandidate) {
+                    log.info("从库 {} 已恢复", slave.getId());
                 }
             } else {
                 slave.healthCheckFailed();
                 registry.updateSlaveAvailability(slave.getId(), false);
-                if (runtimeStateManager != null) {
-                    runtimeStateManager.updateSlaveStatus(slave.getId(), healthy, replicationHealthy, lag, "slave_health_check_failed");
+                if (!healthy) {
+                    evictIdleConnections(slave);
                 }
-                applyGtidProtection(slave, promotedActiveMaster);
-                if (wasAvailable) {
-                    log.warn("从库 {} 不可用，已从负载池移除", slave.getId());
+                if (runtimeStateManager != null) {
+                    String failureReason = !readOnlyConfirmed ? "slave_read_only_unconfirmed" : "slave_health_check_failed";
+                    runtimeStateManager.updateSlaveStatus(slave.getId(), healthy, replicationHealthy, lag, failureReason);
+                }
+                if (healthy) {
+                    applyGtidProtection(slave, promotedActiveMaster);
+                }
+                boolean fallbackNeeded = shouldFallbackSlaveReadTraffic(slave.getId());
+                if (wasAvailable || !readOnlyConfirmed || fallbackNeeded) {
+                    if (wasAvailable || fallbackNeeded) {
+                        log.info("从库 {} 不可用，读请求已切换至主库", slave.getId());
+                    }
                     failoverController.handleSlaveFailure(slave.getId());
                 }
             }
@@ -189,6 +238,13 @@ public class DataSourceHealthChecker {
         synchronized (failoverController) {
             ClusterRuntimeState state = runtimeStateManager.current();
             if (node.getId().equals(state.getActiveMasterId())) {
+                if (reachable && registry.getMaster(node.getId()) == null) {
+                    if (ClusterStatus.MASTER_ACTIVE.equals(state.getStatus())) {
+                        log.debug("节点状态 - 从库 {} 当前保留为主库 (MASTER_ACTIVE, keep-promoted-primary=true)，原主作为从库运行", node.getId());
+                    } else {
+                        log.debug("节点状态 - 从库 {} 当前担任临时主库 (SLAVE_PROMOTED)，读写可用，等待原主恢复", node.getId());
+                    }
+                }
                 updateGtidAvailability(node, reachable);
                 if (!reachable && state.getPendingOriginalMasterId() == null) {
                     failoverController.handleMasterFailure(node.getId());
@@ -283,16 +339,25 @@ public class DataSourceHealthChecker {
         boolean lagRisk = gtidProtectionEnabled && blockSlaveReadsOnRisk && gtidConsistencyInspector != null
                 && gtidConsistencyInspector.exceedsLagLimit(lag);
         boolean admitted = reachable && healthy && readOnly && !positionRisk && !lagRisk;
+        if (channelStatus instanceof GtidReplication.ChannelStatus) {
+            GtidReplication.ChannelStatus ch = (GtidReplication.ChannelStatus) channelStatus;
+            if (ch.configured) {
+                if (dialect.getGlobalReadOnlyStatusSql() != null) {
+                    log.debug("复制状态 - IO: {}, SQL: {}, readOnly: {}", ch.io, ch.sql, Boolean.valueOf(readOnly));
+                } else {
+                    log.debug("复制状态 - IO: {}, SQL: {}", ch.io, ch.sql);
+                }
+            }
+        }
         if (admitted != wasAvailable) {
             if (admitted) {
-                log.info("GTID 复制检查已恢复从读: source={}, replica={}, {}", source.getId(), replica.getId(), channelStatus);
+                log.info("从库 {} 已恢复，读请求已还原至从库", replica.getId());
             } else {
-                log.warn("GTID 复制检查暂停从读: source={}, replica={}, readOnly={}, positionRisk={}, lagRisk={}, {}",
+                log.info("从库 {} 不可用，读请求已切换至主库", replica.getId());
+                log.debug("GTID 复制检查暂停从读详情: source={}, replica={}, readOnly={}, positionRisk={}, lagRisk={}, {}",
                         source.getId(), replica.getId(), readOnly, positionRisk, lagRisk, channelStatus);
             }
         }
-        log.debug("GTID 复制状态（定时检查）: source={}, replica={}, readOnly={}, readEligible={}, {}",
-                source.getId(), replica.getId(), readOnly, admitted, channelStatus);
         updateGtidAvailability(replica, admitted);
         if (admitted) {
             replica.healthCheckSuccess();
@@ -322,7 +387,7 @@ public class DataSourceHealthChecker {
     }
 
     private void applyGtidProtection(DataSourceWrapper slave, boolean promotedActiveMaster) {
-        if (!gtidProtectionEnabled || runtimeStateManager == null || gtidConsistencyInspector == null || slave == null) {
+        if (!gtidProtectionEnabled || runtimeStateManager == null || gtidConsistencyInspector == null || slave == null || !slave.isAvailable()) {
             return;
         }
         if (promotedActiveMaster) {
@@ -336,11 +401,14 @@ public class DataSourceHealthChecker {
             return;
         }
         DataSourceWrapper master = resolveCurrentMasterForSlaveCheck(state, slave.getId());
-        if (master == null) {
+        if (master == null || !master.isAvailable()) {
             return;
         }
 
         String masterGtidSet = getMasterGtidPosition(master);
+        if (masterGtidSet == null) {
+            return;
+        }
         String slaveGtidSet = getExecutedGtidSet(slave);
         Set<String> extraTransactions = gtidConsistencyInspector.detectExtraTransactions(masterGtidSet, slaveGtidSet);
         if (!extraTransactions.isEmpty()) {
@@ -428,7 +496,16 @@ public class DataSourceHealthChecker {
         }
         return slaveNodeId.equals(state.getActiveMasterId())
                 && (ClusterStatus.SLAVE_PROMOTED.equals(state.getStatus())
+                || ClusterStatus.MASTER_ACTIVE.equals(state.getStatus())
                 || state.getStatus() != null && state.getStatus().isRecoveryStage());
+    }
+
+    private boolean isActiveMasterNode(String nodeId) {
+        if (runtimeStateManager == null || nodeId == null) {
+            return false;
+        }
+        ClusterRuntimeState state = runtimeStateManager.current();
+        return state != null && nodeId.equals(state.getActiveMasterId());
     }
 
     private boolean isHealthy(DataSourceWrapper dataSourceWrapper) {
@@ -445,13 +522,40 @@ public class DataSourceHealthChecker {
     }
 
     private Connection openHealthCheckConnection(DataSourceWrapper dataSourceWrapper) throws SQLException {
-        if (isDirectJdbcDatabase(dataSourceWrapper)) {
-            return DriverManager.getConnection(
-                    dataSourceWrapper.getUrl(),
-                    dataSourceWrapper.getUsername(),
-                    dataSourceWrapper.getPassword());
+        if (isDirectJdbcDatabase(dataSourceWrapper)
+                && (dataSourceWrapper.getDataSource() == null
+                || dataSourceWrapper.getDataSource() instanceof com.zaxxer.hikari.HikariDataSource)) {
+            return openDirectConnectionWithTimeout(dataSourceWrapper);
         }
         return dataSourceWrapper.getDataSource().getConnection();
+    }
+
+    private Connection openDirectConnectionWithTimeout(DataSourceWrapper wrapper) throws SQLException {
+        String url = wrapper.getUrl();
+        Properties props = new Properties();
+        if (wrapper.getUsername() != null) {
+            props.setProperty("user", wrapper.getUsername());
+        }
+        if (wrapper.getPassword() != null) {
+            props.setProperty("password", wrapper.getPassword());
+        }
+        String lowerUrl = url == null ? "" : url.toLowerCase();
+        if (lowerUrl.startsWith("jdbc:mysql:") || lowerUrl.startsWith("jdbc:mariadb:")) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                props.setProperty("connectTimeout", "3000");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                props.setProperty("socketTimeout", "5000");
+            }
+        } else if (lowerUrl.startsWith("jdbc:postgresql:")) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                props.setProperty("connectTimeout", "3");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                props.setProperty("socketTimeout", "5");
+            }
+        }
+        return DriverManager.getConnection(url, props);
     }
 
     private boolean isDirectJdbcDatabase(DataSourceWrapper dataSourceWrapper) {
@@ -463,26 +567,63 @@ public class DataSourceHealthChecker {
     }
 
     private boolean checkReplicationHealthy(DataSourceWrapper slave) {
-        DatabaseDialect dialect = resolveDialect(slave);
+        return inspectReplicaStatus(slave, resolveDialect(slave)).replicationHealthy;
+    }
+
+    private ReplicationCheckResult inspectReplicaStatus(DataSourceWrapper slave, DatabaseDialect dialect) {
         if (dialect == null || dialect.getShowReplicaStatusSql() == null) {
-            return true;
+            return new ReplicationCheckResult(true, true);
         }
         try (Connection connection = openHealthCheckConnection(slave);
              Statement statement = connection.createStatement();
              ResultSet rs = statement.executeQuery(dialect.getShowReplicaStatusSql())) {
             if (!rs.next()) {
-                return true;
+                boolean readOnly = dialect.getGlobalReadOnlyStatusSql() == null
+                        || FailoverController.isDialectReadOnly(statement, dialect);
+                return new ReplicationCheckResult(true, readOnly);
             }
             String ioRunning = getNullableColumn(rs, dialect.getReplicaIoRunningColumn());
             String sqlRunning = getNullableColumn(rs, dialect.getReplicaSqlRunningColumn());
-            log.debug("复制状态 - IO: {}, SQL: {}", ioRunning, sqlRunning);
+            boolean readOnly = true;
+            if (dialect.getGlobalReadOnlyStatusSql() != null) {
+                readOnly = FailoverController.isDialectReadOnly(statement, dialect);
+                log.debug("复制状态 - IO: {}, SQL: {}, readOnly: {}", ioRunning, sqlRunning, Boolean.valueOf(readOnly));
+            } else {
+                log.debug("复制状态 - IO: {}, SQL: {}", ioRunning, sqlRunning);
+            }
             if (isPostgreSqlPrimaryRoleState(dialect, ioRunning, sqlRunning)) {
+                boolean activeMaster = isActiveMasterNode(slave.getId());
+                return new ReplicationCheckResult(activeMaster, true);
+            }
+            return new ReplicationCheckResult(dialect.isReplicaRunning(ioRunning, sqlRunning), readOnly);
+        } catch (SQLException ex) {
+            return new ReplicationCheckResult(false, true);
+        }
+    }
+
+    private static final class ReplicationCheckResult {
+        private final boolean replicationHealthy;
+        private final boolean readOnly;
+
+        private ReplicationCheckResult(boolean replicationHealthy, boolean readOnly) {
+            this.replicationHealthy = replicationHealthy;
+            this.readOnly = readOnly;
+        }
+    }
+
+    private boolean ensureReplicaReadOnly(DataSourceWrapper slave, DatabaseDialect dialect) {
+        if (slave == null || dialect == null || dialect.getGlobalReadOnlyStatusSql() == null) {
+            return true;
+        }
+        if (runtimeStateManager != null) {
+            ClusterRuntimeState state = runtimeStateManager.current();
+            if (state != null && (state.isRecoveryInProgress()
+                    || slave.getId().equals(state.getActiveMasterId())
+                    || slave.getId().equals(state.getPendingOriginalMasterId()))) {
                 return true;
             }
-            return dialect.isReplicaRunning(ioRunning, sqlRunning);
-        } catch (SQLException ex) {
-            return false;
         }
+        return failoverController.restoreReplicaReadOnly(slave, dialect);
     }
 
     private boolean isPostgreSqlPrimaryRoleState(DatabaseDialect dialect, String ioRunning, String sqlRunning) {
@@ -532,8 +673,68 @@ public class DataSourceHealthChecker {
         return null;
     }
 
+    private boolean isSlaveBlockedByGtidRisk(String slaveId, long lagSeconds) {
+        if (!gtidProtectionEnabled || runtimeStateManager == null) {
+            return false;
+        }
+        ClusterRuntimeState state = runtimeStateManager.current();
+        if (state == null) {
+            return false;
+        }
+        if (ClusterStatus.CONTAMINATION_RECOVERY.equals(state.getStatus()) || state.isContaminationDetected()) {
+            return true;
+        }
+        return blockSlaveReadsOnRisk
+                && gtidConsistencyInspector != null
+                && gtidConsistencyInspector.exceedsLagLimit(lagSeconds);
+    }
+
+    private boolean shouldRestoreSlaveReadTraffic(String slaveId,
+                                                  boolean wasAvailable,
+                                                  boolean promotedActiveMaster,
+                                                  boolean replicationHealthy) {
+        if (promotedActiveMaster || !replicationHealthy || slaveId == null) {
+            return false;
+        }
+        if (!wasAvailable) {
+            return true;
+        }
+        if (runtimeStateManager == null) {
+            return false;
+        }
+        ClusterRuntimeState state = runtimeStateManager.current();
+        return state != null
+                && ClusterStatus.MASTER_ACTIVE.equals(state.getStatus())
+                && !state.isContaminationDetected()
+                && (state.isSlaveReadsBlocked() || !slaveId.equals(state.getActiveReadNodeId()));
+    }
+
+    private boolean shouldFallbackSlaveReadTraffic(String slaveId) {
+        if (runtimeStateManager == null || slaveId == null) {
+            return false;
+        }
+        ClusterRuntimeState state = runtimeStateManager.current();
+        return state != null
+                && ClusterStatus.MASTER_ACTIVE.equals(state.getStatus())
+                && slaveId.equals(state.getActiveReadNodeId())
+                && !state.isSlaveReadsBlocked();
+    }
+
+    private void evictIdleConnections(DataSourceWrapper wrapper) {
+        if (wrapper == null || !(wrapper.getDataSource() instanceof com.zaxxer.hikari.HikariDataSource)) {
+            return;
+        }
+        com.zaxxer.hikari.HikariDataSource hikari = (com.zaxxer.hikari.HikariDataSource) wrapper.getDataSource();
+        if (hikari.getHikariPoolMXBean() != null) {
+            try {
+                hikari.getHikariPoolMXBean().softEvictConnections();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     private String getMasterGtidPosition(DataSourceWrapper master) {
-        if (master == null) {
+        if (master == null || !master.isAvailable()) {
             return null;
         }
         DatabaseDialect dialect = resolveDialect(master);
@@ -546,13 +747,15 @@ public class DataSourceHealthChecker {
             if (rs.next()) {
                 return getNullableColumn(rs, dialect.getExecutedPositionColumn());
             }
-        } catch (SQLException ex) {
-            log.debug("读取主库复制位点失败: nodeId={}, reason={}", master.getId(), ex.getMessage());
+        } catch (SQLException ignored) {
         }
         return null;
     }
 
     private String getExecutedGtidSet(DataSourceWrapper slave) {
+        if (slave == null || !slave.isAvailable()) {
+            return null;
+        }
         DatabaseDialect dialect = resolveDialect(slave);
         if (dialect == null || dialect.getShowReplicaStatusSql() == null || dialect.getExecutedPositionColumn() == null) {
             return getMasterGtidPosition(slave);
@@ -567,7 +770,7 @@ public class DataSourceHealthChecker {
                 }
             }
         } catch (SQLException ex) {
-            log.debug("读取从库复制位点失败: nodeId={}, reason={}", slave.getId(), ex.getMessage());
+            return null;
         }
         return getMasterGtidPosition(slave);
     }
@@ -619,7 +822,7 @@ public class DataSourceHealthChecker {
             info.put("available", Boolean.valueOf(slave.isAvailable()));
             info.put("consecutiveFailures", Integer.valueOf(slave.getConsecutiveFailures()));
             info.put("avgResponseTime", Long.valueOf(slave.getAvgResponseTime()));
-            info.put("replicationLagSeconds", Long.valueOf(getReplicationLagSeconds(slave)));
+            info.put("replicationLagSeconds", Long.valueOf(slave.isAvailable() ? getReplicationLagSeconds(slave) : 0L));
             return info;
         }).collect(Collectors.toList()));
         return status;

@@ -20,6 +20,7 @@ public class MysqlDatabaseDialect implements DatabaseDialect {
     public static final String ENABLE_SUPER_READ_ONLY_SQL = "SET GLOBAL SUPER_READ_ONLY=ON";
     public static final String DISABLE_READ_ONLY_SQL = "SET GLOBAL READ_ONLY=OFF";
     public static final String DISABLE_SUPER_READ_ONLY_SQL = "SET GLOBAL SUPER_READ_ONLY=OFF";
+    public static final String GLOBAL_READ_ONLY_STATUS_SQL = "SELECT (@@GLOBAL.read_only = 1 AND @@GLOBAL.super_read_only = 1)";
 
     public static final String COLUMN_EXECUTED_GTID_SET = "Executed_Gtid_Set";
     public static final String COLUMN_SLAVE_IO_RUNNING = "Slave_IO_Running";
@@ -92,6 +93,11 @@ public class MysqlDatabaseDialect implements DatabaseDialect {
     @Override
     public String getEnableStrictReadOnlySql() {
         return ENABLE_SUPER_READ_ONLY_SQL;
+    }
+
+    @Override
+    public String getGlobalReadOnlyStatusSql() {
+        return GLOBAL_READ_ONLY_STATUS_SQL;
     }
 
     @Override

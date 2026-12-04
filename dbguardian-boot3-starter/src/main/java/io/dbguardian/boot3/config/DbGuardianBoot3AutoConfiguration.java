@@ -156,13 +156,18 @@ public class DbGuardianBoot3AutoConfiguration {
     public DataSource routingDataSource(
             @Qualifier("dbguardianMasterDataSource") DataSource masterDataSource,
             @Autowired(required = false) @Qualifier("dbguardianSlaveDataSource") DataSource slaveDataSource,
-            ClusterRuntimeStateManager runtimeStateManager) {
+            ClusterRuntimeStateManager runtimeStateManager,
+            @Autowired(required = false) DataSourceRegistry dataSourceRegistry,
+            @Autowired(required = false) FailoverController failoverController) {
         Map<Object, Object> targetDataSources = new LinkedHashMap<Object, Object>();
         targetDataSources.put(DbGuardianRoutingDataSource.MASTER_KEY, masterDataSource);
         targetDataSources.put(DbGuardianRoutingDataSource.SLAVE_KEY, slaveDataSource != null ? slaveDataSource : masterDataSource);
 
         DbGuardianRoutingDataSource routingDataSource = new DbGuardianRoutingDataSource();
         routingDataSource.setRuntimeStateManager(runtimeStateManager);
+        routingDataSource.setDataSourceRegistry(dataSourceRegistry);
+        routingDataSource.setFailoverController(failoverController);
+        routingDataSource.setMasterDataSource(masterDataSource);
         routingDataSource.setTargetDataSources(targetDataSources);
         routingDataSource.setDefaultTargetDataSource(masterDataSource);
         routingDataSource.setLenientFallback(false);
@@ -403,6 +408,7 @@ public class DbGuardianBoot3AutoConfiguration {
     }
 
     private DataSource createDataSource(SpringDataSourceProperties.NodeProperties node, String defaultPoolName, boolean failFast) {
+        boolean slavePool = "dbguardian-slave-pool".equals(defaultPoolName);
         HikariDataSource dataSource = new HikariDataSource();
         dataSource.setJdbcUrl(node.getUrl());
         dataSource.setUsername(node.getUsername());
@@ -410,9 +416,16 @@ public class DbGuardianBoot3AutoConfiguration {
         if (node.getDriverClassName() != null && !node.getDriverClassName().trim().isEmpty()) {
             dataSource.setDriverClassName(node.getDriverClassName());
         }
+        configureDriverTimeouts(dataSource, node.getUrl());
         dataSource.setMaximumPoolSize(node.getHikari().getMaximumPoolSize());
         dataSource.setMinimumIdle(failFast ? node.getHikari().getMinimumIdle() : 0);
-        dataSource.setConnectionTimeout(node.getHikari().getConnectionTimeout());
+        long configuredTimeout = node.getHikari().getConnectionTimeout();
+        if (slavePool && configuredTimeout == 30000L) {
+            dataSource.setConnectionTimeout(3000L);
+            dataSource.setValidationTimeout(1500L);
+        } else {
+            dataSource.setConnectionTimeout(configuredTimeout);
+        }
         dataSource.setIdleTimeout(node.getHikari().getIdleTimeout());
         dataSource.setMaxLifetime(node.getHikari().getMaxLifetime());
         dataSource.setPoolName(node.getHikari().getPoolName() != null ? node.getHikari().getPoolName() : defaultPoolName);
@@ -421,5 +434,27 @@ public class DbGuardianBoot3AutoConfiguration {
             dataSource.setInitializationFailTimeout(-1L);
         }
         return dataSource;
+    }
+
+    private void configureDriverTimeouts(HikariDataSource dataSource, String url) {
+        if (url == null) {
+            return;
+        }
+        String lowerUrl = url.toLowerCase();
+        if (lowerUrl.startsWith("jdbc:mysql:") || lowerUrl.startsWith("jdbc:mariadb:")) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                dataSource.addDataSourceProperty("connectTimeout", "3000");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                dataSource.addDataSourceProperty("socketTimeout", "10000");
+            }
+        } else if (lowerUrl.startsWith("jdbc:postgresql:")) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                dataSource.addDataSourceProperty("connectTimeout", "3");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                dataSource.addDataSourceProperty("socketTimeout", "10");
+            }
+        }
     }
 }

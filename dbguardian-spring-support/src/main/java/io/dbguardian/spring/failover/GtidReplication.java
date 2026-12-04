@@ -63,11 +63,11 @@ final class GtidReplication {
     }
 
     static final class ChannelStatus {
-        private final boolean configured;
+        final boolean configured;
         private final boolean expectedSource;
         final boolean running;
-        private final String io;
-        private final String sql;
+        final String io;
+        final String sql;
         private final int ioError;
         private final int sqlError;
         final long lagSeconds;

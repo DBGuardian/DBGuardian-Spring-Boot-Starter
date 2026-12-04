@@ -47,6 +47,16 @@ Spring Boot 3.x：
 </dependency>
 ```
 
+Spring Boot 4.x：
+
+```xml
+<dependency>
+    <groupId>io.dbguardian</groupId>
+    <artifactId>dbguardian-boot4-starter</artifactId>
+    <version>1.0.0</version>
+</dependency>
+```
+
 #### 数据库方言 `pom.xml` 配置示例
 
 按 Spring Boot 版本选择一个 Starter，再按数据库从下方选择一组「方言 + JDBC 驱动」依赖，一起放入应用 `pom.xml` 的 `<dependencies>` 中。方言与 Starter 使用相同版本。若 Spring Boot 未管理示例所用坐标的驱动版本（例如较早的 Spring Boot 2.7 小版本可能不管理 `com.mysql:mysql-connector-j`），请为该驱动依赖显式指定兼容的 `<version>`。
@@ -287,9 +297,10 @@ public class UserService {
 
 ## 依赖要求
 
-- Spring Boot 2.7.x 使用 `dbguardian-boot2-starter`
-- Spring Boot 3.x 使用 `dbguardian-boot3-starter`
-- Java 8 / 11 / 17 / 21，按 Spring Boot 版本选择兼容组合
+- Spring Boot 2.7.x 使用 `dbguardian-boot2-starter`（Java 8 / 11）
+- Spring Boot 3.0.x ~ 3.5.x 使用 `dbguardian-boot3-starter`（Java 17 / 21 / 25）
+- Spring Boot 4.0.x ~ 4.2.x 使用 `dbguardian-boot4-starter`（Java 17 / 21 / 25 / 27）
+- Java 8 / 11 / 17 / 21 / 25 / 27，按 Spring Boot 版本选择兼容组合
 - MySQL 5.7+ / 8.0+、PostgreSQL 或 MariaDB 10.11+
 - Redis 6.x+（可选，用于分布式协调）
 

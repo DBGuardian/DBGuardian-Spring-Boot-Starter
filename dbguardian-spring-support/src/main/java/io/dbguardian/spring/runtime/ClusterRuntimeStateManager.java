@@ -92,7 +92,11 @@ public class ClusterRuntimeStateManager {
         }
         String normalized = sanitizeMessage(message);
         if ("NORMAL".equalsIgnoreCase(normalized)) {
-            stateMachine.markMasterActive(current().getActiveMasterId(), current().getActiveReadNodeId(), "redis_status_replayed");
+            ClusterRuntimeState state = current();
+            if (ClusterStatus.MASTER_ACTIVE.equals(state.getStatus()) && state.isSlaveReadsBlocked()) {
+                return;
+            }
+            stateMachine.markMasterActive(state.getActiveMasterId(), state.getActiveReadNodeId(), "redis_status_replayed");
             return;
         }
         if ("SLAVE_PROMOTED".equalsIgnoreCase(normalized)) {
@@ -152,7 +156,19 @@ public class ClusterRuntimeStateManager {
         if (normalized.startsWith("SLAVE_STATUS:")) {
             String[] parts = normalized.split(":");
             if (parts.length >= 3) {
-                updateSlaveStatus(parts[1], Boolean.parseBoolean(parts[2]), Boolean.parseBoolean(parts[2]), 0L, "redis_status_replayed");
+                String slaveId = parts[1];
+                boolean available = Boolean.parseBoolean(parts[2]);
+                updateSlaveStatus(slaveId, available, available, 0L, "redis_status_replayed");
+                ClusterRuntimeState state = current();
+                if (ClusterStatus.MASTER_ACTIVE.equals(state.getStatus())
+                        && state.getActiveMasterId() != null
+                        && !slaveId.equals(state.getActiveMasterId())) {
+                    if (available) {
+                        restoreSlaveReads(state.getActiveMasterId(), slaveId, "redis_slave_recovered");
+                    } else {
+                        markSlaveReadsFallbackToMaster(state.getActiveMasterId(), "redis_slave_unavailable");
+                    }
+                }
             }
         }
     }

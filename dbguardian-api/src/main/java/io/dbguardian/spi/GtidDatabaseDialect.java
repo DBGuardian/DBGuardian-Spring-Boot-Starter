@@ -15,6 +15,7 @@ public interface GtidDatabaseDialect extends DatabaseDialect {
     PositionOrder comparePositions(String left, String right);
 
     /** Optional query returning the server's global write fence as a boolean in the first column. */
+    @Override
     default String getGlobalReadOnlyStatusSql() {
         return null;
     }
